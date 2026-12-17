@@ -728,10 +728,12 @@ if command -v script >/dev/null 2>&1; then
 fi
 run_pty() {
   local keys=$1 wrapper=$2
+  # Keep the pipe open briefly: BSD script(1) turns an immediate EOF into ^D
+  # on the pty, which would race the first read.
   if [ "$pty_style" = linux ]; then
-    printf '%s' "$keys" | script -qec "$wrapper" /dev/null
+    { printf '%s' "$keys"; sleep 1; } | script -qec "$wrapper" /dev/null
   elif [ "$pty_style" = bsd ]; then
-    printf '%s' "$keys" | script -q /dev/null "$wrapper"
+    { printf '%s' "$keys"; sleep 1; } | script -q /dev/null "$wrapper"
   else
     return 127
   fi
