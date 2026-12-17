@@ -1,0 +1,687 @@
+#!/usr/bin/env bash
+# staged -- show and run Privileged Shell Workflow task scripts with approval.
+#
+# Usage:
+#   staged apply [selector] [-n] [-y] [--expect HASH] [--show] [--root DIR]
+#   staged revert [selector] [-n] [-y] [--expect HASH] [--show] [--root DIR]
+#   staged list [--root DIR]
+#
+# A selector is a 1-based row number from `staged list` (newest first) or a
+# substring of the task directory name. Before displaying the confirmation,
+# the selected script is copied to a private temporary directory and hashed;
+# only that verified copy is ever executed.
+set -Eeuo pipefail
+umask 077
+shopt -s nullglob
+
+prog=staged
+tmpdir=''
+cleanup() {
+  if [ -n "${tmpdir:-}" ] && [ -d "$tmpdir" ]; then
+    rm -rf "$tmpdir"
+  fi
+}
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+die() {
+  printf '%s: %s\n' "$prog" "$1" >&2
+  exit 1
+}
+
+usage() {
+  cat <<'EOF'
+Usage:
+  staged apply [selector] [options]
+  staged revert [selector] [options]
+  staged list [options]
+
+Run or inspect paired Privileged Shell Workflow task scripts.
+
+Actions:
+  apply [selector]    run the apply script of the selected task
+  revert [selector]   run the revert script of the selected task
+  list                print tasks, newest first, with age and applied state
+
+Selector:
+  1-based row number from `staged list` (newest first), or a substring of the
+  task directory name. With no selector, apply picks the newest apply script;
+  revert picks the newest applied task with a revert script.
+
+Options:
+  -n, --dry-run       print task details and SHA-256, do not prompt or run
+  -y, --yes           run without the interactive confirmation prompt
+      --expect HASH   require the staged copy SHA-256 to match HASH
+                      (64 hex characters, case-insensitive)
+      --show          print the staged script copy (cat -v) before prompting
+      --root DIR      task root (default: $STAGED_ROOT or
+                      ${XDG_STATE_HOME:-$HOME/.local/state}/privileged-shell/tasks)
+  -h, --help          this text
+
+Environment:
+  STAGED_ROOT         task root directory (overridden by --root)
+  STAGED_YES=1        same as --yes
+  STAGED_SHARED=1     child scripts run with umask 027 (group-readable, not
+                      group-writable) instead of 077
+
+Each apply/revert run copies the selected script to a private temporary
+directory, prints its SHA-256, and re-verifies that copy immediately before
+running it. The original task directory is exported as STAGED_TASK_DIR, the
+original script path as STAGED_SCRIPT_PATH, the matching .log path as
+STAGED_LOG, and the action as STAGED_MODE=apply|revert.
+EOF
+}
+
+action=''
+selector=''
+dry_run=0
+assume_yes=0
+show_copy=0
+expect_hash=''
+expect_set=0
+root_override=''
+[ "${STAGED_YES:-}" = 1 ] && assume_yes=1
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -n|--dry-run) dry_run=1 ;;
+    -y|--yes) assume_yes=1 ;;
+    --show) show_copy=1 ;;
+    --expect)
+      [ "$#" -ge 2 ] || die '--expect requires a SHA-256 hash'
+      expect_hash=$2
+      expect_set=1
+      shift
+      ;;
+    --expect=*)
+      expect_hash=${1#--expect=}
+      expect_set=1
+      ;;
+    --root)
+      [ "$#" -ge 2 ] || die '--root requires a directory'
+      root_override=$2
+      shift
+      ;;
+    --root=*) root_override=${1#--root=} ;;
+    -h|--help) usage; exit 0 ;;
+    --) shift
+      while [ "$#" -gt 0 ]; do
+        if [ -z "$action" ]; then
+          action=$1
+        elif [ -z "$selector" ]; then
+          selector=$1
+        else
+          die "unexpected argument: $1"
+        fi
+        shift
+      done
+      break
+      ;;
+    -*) die "unknown option: $1" ;;
+    *)
+      if [ -z "$action" ]; then
+        action=$1
+      elif [ -z "$selector" ]; then
+        selector=$1
+      else
+        die "unexpected argument: $1"
+      fi
+      ;;
+  esac
+  shift
+done
+
+[ -n "$action" ] || die 'missing action (apply, revert, or list)'
+case "$action" in
+  apply|revert|list) ;;
+  *) die "unknown action: $action (expected apply, revert, or list)" ;;
+esac
+if [ "$action" = list ] && [ -n "$selector" ]; then
+  die 'list does not accept a selector'
+fi
+if [ "$expect_set" -eq 1 ]; then
+  case "$expect_hash" in
+    ''|*[!0-9a-fA-F]*)
+      die '--expect requires exactly 64 hex characters'
+      ;;
+  esac
+  if [ "${#expect_hash}" -ne 64 ]; then
+    die '--expect requires exactly 64 hex characters'
+  fi
+fi
+
+if [ -n "$root_override" ]; then
+  root=$root_override
+elif [ -n "${STAGED_ROOT:-}" ]; then
+  root=$STAGED_ROOT
+else
+  home=${HOME:-}
+  [ -n "$home" ] || die 'HOME is not set and STAGED_ROOT was not provided'
+  root="${XDG_STATE_HOME:-$home/.local/state}/privileged-shell/tasks"
+fi
+[ -n "$root" ] || die 'task root is empty'
+case "$root" in
+  /*) ;;
+  *) root="$PWD/$root" ;;
+esac
+while [ "$root" != / ] && [ "${root%/}" != "$root" ]; do
+  root=${root%/}
+done
+
+tab=$(printf '\t')
+
+# ----------------------------------------------------------------- helpers --
+
+stat_epoch() {
+  local f=$1 t=''
+  if t=$(stat -c %Y "$f" 2>/dev/null); then
+    case "$t" in
+      ''|*[!0-9]*) ;;
+      *) printf '%s\n' "$t"; return 0 ;;
+    esac
+  fi
+  if t=$(stat -f %m "$f" 2>/dev/null); then
+    case "$t" in
+      ''|*[!0-9]*) ;;
+      *) printf '%s\n' "$t"; return 0 ;;
+    esac
+  fi
+  printf '%s: cannot read mtime of %s\n' "$prog" "$f" >&2
+  return 1
+}
+
+iso_from_epoch() {
+  local t=$1 out=''
+  if out=$(date -u -d "@$t" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null); then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  if out=$(date -u -r "$t" '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null); then
+    printf '%s\n' "$out"
+    return 0
+  fi
+  printf '%s: cannot format time %s (date supports neither -d @epoch nor -r epoch)\n' "$prog" "$t" >&2
+  return 1
+}
+
+human_age() {
+  local secs=$1
+  if [ "$secs" -lt 0 ]; then secs=0; fi
+  if [ "$secs" -lt 60 ]; then
+    printf '%ss\n' "$secs"
+  elif [ "$secs" -lt 3600 ]; then
+    printf '%sm\n' "$((secs / 60))"
+  elif [ "$secs" -lt 86400 ]; then
+    printf '%sh\n' "$((secs / 3600))"
+  else
+    printf '%sd\n' "$((secs / 86400))"
+  fi
+}
+
+sha256_file() {
+  local f=$1 out=''
+  if command -v sha256sum >/dev/null 2>&1; then
+    out=$(sha256sum "$f" 2>/dev/null) || return 1
+    out=${out%% *}
+  elif command -v shasum >/dev/null 2>&1; then
+    out=$(shasum -a 256 "$f" 2>/dev/null) || return 1
+    out=${out%% *}
+  elif command -v openssl >/dev/null 2>&1; then
+    out=$(openssl dgst -sha256 "$f" 2>/dev/null) || return 1
+    out=${out##* }
+  else
+    printf '%s: no SHA-256 tool found (need sha256sum, shasum -a 256, or openssl)\n' "$prog" >&2
+    return 1
+  fi
+  case "$out" in
+    ''|*[!0-9a-fA-F]*)
+      printf '%s: SHA-256 tool returned an unexpected result for %s\n' "$prog" "$f" >&2
+      return 1
+      ;;
+  esac
+  if [ "${#out}" -ne 64 ]; then
+    printf '%s: SHA-256 tool returned a %s-character hash for %s\n' "$prog" "${#out}" "$f" >&2
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
+
+# Sets global found_script. Returns 0 when one script was found, 1 when none,
+# and 2 (after printing an error) when more than one matched.
+found_script=''
+locate_script() {
+  local dir=$1 suffix=$2 f n=0 found=''
+  for f in "$dir"/*_"$suffix".sh; do
+    [ -f "$f" ] || continue
+    n=$((n + 1))
+    if [ "$n" -eq 1 ]; then found=$f; fi
+  done
+  found_script=$found
+  if [ "$n" -gt 1 ]; then
+    printf '%s: multiple *_%s.sh scripts in %s\n' "$prog" "$suffix" "$dir" >&2
+    return 2
+  fi
+  if [ "$n" -eq 1 ]; then return 0; fi
+  return 1
+}
+
+log_for_script() {
+  local s=$1
+  case "$s" in
+    *.sh) printf '%s.log\n' "${s%.sh}" ;;
+    *) printf '%s.log\n' "$s.log" ;;
+  esac
+}
+
+# Canonical task order: newest first by the primary script's mtime (apply if
+# present, otherwise revert). Emits mtime, task name, apply script, revert
+# script separated by tabs; absent scripts are printed as "-".
+task_rows() {
+  local d name apply_script revert_script script m rc
+  for d in "$root"/*; do
+    [ -d "$d" ] || continue
+    name=${d##*/}
+    apply_script=''
+    revert_script=''
+    rc=0
+    locate_script "$d" apply || rc=$?
+    if [ "$rc" -eq 2 ]; then return 1; fi
+    apply_script=$found_script
+    rc=0
+    locate_script "$d" revert || rc=$?
+    if [ "$rc" -eq 2 ]; then return 1; fi
+    revert_script=$found_script
+    script=''
+    if [ -n "$apply_script" ]; then
+      script=$apply_script
+    elif [ -n "$revert_script" ]; then
+      script=$revert_script
+    else
+      continue
+    fi
+    m=$(stat_epoch "$script") || return 1
+    [ -n "$apply_script" ] || apply_script='-'
+    [ -n "$revert_script" ] || revert_script='-'
+    printf '%s\t%s\t%s\t%s\n' "$m" "$name" "$apply_script" "$revert_script"
+  done
+}
+
+rows=''
+load_rows() {
+  local raw
+  raw=$(task_rows) || exit 1
+  if [ -n "$raw" ]; then
+    rows=$(printf '%s\n' "$raw" | LC_ALL=C sort -t "$tab" -k1,1nr -k2,2) || exit 1
+  else
+    rows=''
+  fi
+}
+
+is_applied() {
+  local task=$1 apply_field=$2 f
+  if [ "$apply_field" != - ]; then
+    f=$(log_for_script "$apply_field")
+    if [ -f "$f" ]; then return 0; fi
+  fi
+  for f in "$root/$task"/*_apply.log; do
+    if [ -f "$f" ]; then return 0; fi
+  done
+  return 1
+}
+
+script_description() {
+  local file=$1 line text n=0 first=1
+  while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$first" -eq 1 ]; then
+      first=0
+      case "$line" in
+        '#!'*) continue ;;
+      esac
+    fi
+    case "$line" in
+      '#'*)
+        text=${line#\#}
+        case "$text" in
+          ' '*) text=${text# } ;;
+        esac
+        printf '%s\n' "$text"
+        n=$((n + 1))
+        if [ "$n" -ge 3 ]; then break; fi
+        ;;
+      '')
+        if [ "$n" -eq 0 ]; then
+          continue
+        fi
+        break
+        ;;
+      *) break ;;
+    esac
+  done < "$file"
+}
+
+# Remove C0 control characters and DEL from text meant for the terminal.
+sanitize_text() {
+  printf '%s' "$1" | LC_ALL=C tr -d '\000-\037\177'
+}
+
+print_description() {
+  local desc=$1 line
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=$(sanitize_text "$line")
+    printf '  %s\n' "$line"
+  done <<EOF
+$desc
+EOF
+}
+
+print_table_header() {
+  printf '%-3s %-20s %-6s %-7s %s\n' '#' 'created (UTC)' 'age' 'applied' 'task'
+}
+
+# -------------------------------------------------------------------- list --
+
+if [ "$action" = list ]; then
+  if [ ! -e "$root" ]; then
+    printf 'No tasks: %s\n' "$root"
+    exit 0
+  fi
+  if [ ! -d "$root" ]; then
+    die "task root is not a directory: $root"
+  fi
+  print_table_header
+  load_rows
+  if [ -z "$rows" ]; then
+    exit 0
+  fi
+  now=$(date -u +%s)
+  idx=0
+  while IFS="$tab" read -r mtime name apply_field revert_field; do
+    [ -n "$name" ] || continue
+    idx=$((idx + 1))
+    iso=$(iso_from_epoch "$mtime") || exit 1
+    age=$(human_age $((now - mtime)))
+    applied=no
+    if is_applied "$name" "$apply_field"; then
+      applied=yes
+    fi
+    display_name=$(sanitize_text "$name")
+    printf '%-3s %-20s %-6s %-7s %s\n' "$idx" "$iso" "$age" "$applied" "$display_name"
+  done <<EOF
+$rows
+EOF
+  exit 0
+fi
+
+# --------------------------------------------------------------- apply/revert
+
+if [ ! -e "$root" ]; then
+  die "task root not found: $root"
+fi
+if [ ! -d "$root" ]; then
+  die "task root is not a directory: $root"
+fi
+load_rows
+if [ -z "$rows" ]; then
+  die "no tasks found in $root"
+fi
+
+selected_name=''
+selected_apply_field='-'
+selected_revert_field='-'
+match_count=0
+
+if [ -n "$selector" ]; then
+  case "$selector" in
+    *[!0-9]*)
+      while IFS="$tab" read -r mtime name apply_field revert_field; do
+        [ -n "$name" ] || continue
+        case "$name" in
+          *"$selector"*)
+            match_count=$((match_count + 1))
+            selected_name=$name
+            selected_apply_field=$apply_field
+            selected_revert_field=$revert_field
+            ;;
+        esac
+      done <<EOF
+$rows
+EOF
+      if [ "$match_count" -eq 0 ]; then
+        die "no task matches selector: $selector"
+      fi
+      if [ "$match_count" -gt 1 ]; then
+        die "selector matches multiple tasks: $selector"
+      fi
+      ;;
+    *)
+      target_idx=$((10#$selector))
+      if [ "$target_idx" -lt 1 ]; then
+        die "selector must be at least 1: $selector"
+      fi
+      idx=0
+      while IFS="$tab" read -r mtime name apply_field revert_field; do
+        [ -n "$name" ] || continue
+        idx=$((idx + 1))
+        if [ "$idx" -eq "$target_idx" ]; then
+          match_count=1
+          selected_name=$name
+          selected_apply_field=$apply_field
+          selected_revert_field=$revert_field
+          break
+        fi
+      done <<EOF
+$rows
+EOF
+      if [ "$match_count" -eq 0 ]; then
+        die "selector out of range: $selector (list has $idx tasks)"
+      fi
+      ;;
+  esac
+else
+  if [ "$action" = apply ]; then
+    while IFS="$tab" read -r mtime name apply_field revert_field; do
+      [ -n "$name" ] || continue
+      if [ "$apply_field" != - ]; then
+        match_count=1
+        selected_name=$name
+        selected_apply_field=$apply_field
+        selected_revert_field=$revert_field
+        break
+      fi
+    done <<EOF
+$rows
+EOF
+    if [ "$match_count" -eq 0 ]; then
+      die "no task with an apply script in $root"
+    fi
+  else
+    while IFS="$tab" read -r mtime name apply_field revert_field; do
+      [ -n "$name" ] || continue
+      if [ "$revert_field" != - ]; then
+        if is_applied "$name" "$apply_field"; then
+          match_count=1
+          selected_name=$name
+          selected_apply_field=$apply_field
+          selected_revert_field=$revert_field
+          break
+        fi
+      fi
+    done <<EOF
+$rows
+EOF
+    if [ "$match_count" -eq 0 ]; then
+      while IFS="$tab" read -r mtime name apply_field revert_field; do
+        [ -n "$name" ] || continue
+        if [ "$revert_field" != - ]; then
+          match_count=1
+          selected_name=$name
+          selected_apply_field=$apply_field
+          selected_revert_field=$revert_field
+          break
+        fi
+      done <<EOF
+$rows
+EOF
+      if [ "$match_count" -eq 0 ]; then
+        die "no task with a revert script in $root"
+      fi
+      printf '%s: warning: no applied task found in %s; falling back to newest revert task: %s\n' \
+        "$prog" "$root" "$(sanitize_text "$selected_name")" >&2
+    fi
+  fi
+fi
+
+selected_dir="$root/$selected_name"
+if [ "$action" = apply ]; then
+  if [ "$selected_apply_field" = - ]; then
+    die "task has no apply script: $selected_dir"
+  fi
+  selected_script=$selected_apply_field
+else
+  if [ "$selected_revert_field" = - ]; then
+    die "task has no revert script: $selected_dir"
+  fi
+  selected_script=$selected_revert_field
+fi
+log_path=$(log_for_script "$selected_script")
+applied=no
+if is_applied "$selected_name" "$selected_apply_field"; then
+  applied=yes
+fi
+
+# Copy for approval before displaying anything about the selected script.
+script_mtime=$(stat_epoch "$selected_script") || exit 1
+tmpdir=$(mktemp -d "${TMPDIR:-/tmp}/staged.XXXXXX") || die 'cannot create private temporary directory'
+chmod 700 "$tmpdir" || die "cannot secure temporary directory: $tmpdir"
+copy_name=${selected_script##*/}
+copy="$tmpdir/$copy_name"
+cp -- "$selected_script" "$copy" || die "cannot copy script for approval: $selected_script"
+chmod 700 "$copy" || die "cannot secure script copy: $copy"
+touch -r "$selected_script" "$copy" 2>/dev/null || true
+
+if ! copy_hash=$(sha256_file "$copy"); then
+  die "cannot compute SHA-256 of script copy: $selected_script"
+fi
+if [ "$expect_set" -eq 1 ]; then
+  copy_hash_lc=$(printf '%s' "$copy_hash" | LC_ALL=C tr 'A-F' 'a-f')
+  expect_hash_lc=$(printf '%s' "$expect_hash" | LC_ALL=C tr 'A-F' 'a-f')
+  if [ "$copy_hash_lc" != "$expect_hash_lc" ]; then
+    die "SHA-256 mismatch for $(sanitize_text "$selected_script"): expected $expect_hash_lc, got $copy_hash_lc"
+  fi
+fi
+
+created_iso=$(iso_from_epoch "$script_mtime") || exit 1
+now=$(date -u +%s)
+age=$(human_age $((now - script_mtime)))
+display_name=$(sanitize_text "$selected_name")
+display_script=$(sanitize_text "$selected_script")
+display_log=$(sanitize_text "$log_path")
+
+printf 'Task:      %s\n' "$display_name"
+printf 'Script:    %s\n' "$display_script"
+printf 'Created:   %s (%s ago)\n' "$created_iso" "$age"
+printf 'Applied:   %s\n' "$applied"
+printf 'Log:       %s\n' "$display_log"
+printf 'SHA256:    %s\n' "$copy_hash"
+printf 'Does:\n'
+description=$(script_description "$copy")
+if [ -n "$description" ]; then
+  print_description "$description"
+else
+  printf '  (no leading description comment)\n'
+fi
+if [ "$show_copy" -eq 1 ]; then
+  printf 'Content (cat -v):\n'
+  cat -v "$copy"
+  printf '\n'
+fi
+
+if [ "$dry_run" -eq 1 ]; then
+  printf 'Dry run: not running.\n'
+  exit 0
+fi
+
+if [ "$assume_yes" -ne 1 ]; then
+  if [ ! -t 0 ]; then
+    die 'cannot prompt for confirmation: stdin is not a terminal (use -y or STAGED_YES=1)'
+  fi
+  printf 'Press Enter to run, any other key to abort: '
+  answer=''
+  if ! IFS= read -r -n 1 answer; then
+    printf '\nAborted.\n'
+    exit 1
+  fi
+  printf '\n'
+  if [ -n "$answer" ]; then
+    printf 'Aborted.\n'
+    exit 1
+  fi
+fi
+
+# Compatibility for older scripts that derive paths from BASH_SOURCE: seed
+# the private copy directory with existing regular task files (state, logs),
+# never touching the approved script copy and never copying subdirectories.
+copy_existing_one() {
+  local f=$1 name dest
+  [ -f "$f" ] || return 0
+  [ -L "$f" ] && return 0
+  name=${f##*/}
+  [ "$name" = "$copy_name" ] && return 0
+  dest="$tmpdir/$name"
+  [ -e "$dest" ] && return 0
+  [ -L "$dest" ] && return 0
+  cp "$f" "$dest" 2>/dev/null || true
+  return 0
+}
+for f in "$selected_dir"/* "$selected_dir"/.[!.]* "$selected_dir"/..?*; do
+  if [ -e "$f" ] || [ -L "$f" ]; then
+    copy_existing_one "$f"
+  fi
+done
+
+if ! recheck_hash=$(sha256_file "$copy"); then
+  die 'cannot re-verify SHA-256 of script copy'
+fi
+if [ "$recheck_hash" != "$copy_hash" ]; then
+  die 'approval integrity check failed: script copy changed after display'
+fi
+
+child_rc=0
+(
+  if [ "${STAGED_SHARED:-}" = 1 ]; then
+    umask 027
+  else
+    umask 077
+  fi
+  export STAGED_TASK_DIR="$selected_dir"
+  export STAGED_SCRIPT_PATH="$selected_script"
+  export STAGED_LOG="$log_path"
+  export STAGED_MODE="$action"
+  cd "$selected_dir" || exit 1
+  bash "$copy"
+) || child_rc=$?
+
+# Compatibility for older scripts that derived their files from BASH_SOURCE:
+# bring back newly created regular files from the private copy directory,
+# never overwriting anything that already exists in the task directory.
+copy_back_one() {
+  local f=$1 name dest
+  [ -f "$f" ] || return 0
+  [ -L "$f" ] && return 0
+  name=${f##*/}
+  [ "$name" = "$copy_name" ] && return 0
+  dest="$selected_dir/$name"
+  [ -e "$dest" ] && return 0
+  [ -L "$dest" ] && return 0
+  cp "$f" "$dest" 2>/dev/null || true
+  return 0
+}
+for f in "$tmpdir"/* "$tmpdir"/.[!.]* "$tmpdir"/..?*; do
+  if [ -e "$f" ] || [ -L "$f" ]; then
+    copy_back_one "$f"
+  fi
+done
+
+exit "$child_rc"

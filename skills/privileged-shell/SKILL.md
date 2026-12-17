@@ -1,149 +1,179 @@
 ---
 name: Privileged Shell Workflow
-description: Any task requiring sudo, whether it changes state or only inspects.
+description: Any terminal step the user must run on any host, including sudo, password or vault unlock, interactive login, or a one-off script that needs secrets the agent must not see.
 ---
 
 # Privileged Shell Workflow
 
 ## When to use
 
-Use whenever the requested operation requires `sudo`, whether it changes system
-state or only performs privileged inspection. Agents cannot enter or handle the
-user's sudo password. Prepare scripts for the user to run interactively instead
-of asking for credentials or trying to capture them, then watch the resulting
-log instead of asking the user to report back (see “Watching the log”).
+Use this whenever the next step must run in the user's terminal on any host:
+`sudo` commands, unlocking a password manager or vault, interactive login, a
+one-off script that needs secrets the agent must not see, or privileged
+inspection. It is not limited to `sudo` and not limited to one machine.
+
+The agent cannot enter or handle passwords, vault unlock secrets, tokens, or
+interactive login credentials. Prepare scripts for the user to run
+interactively instead of asking for credentials or trying to capture them, then
+watch the resulting log instead of asking the user to report back.
+
+When asking the user to run anything in a terminal, use this workflow instead of
+pasting ad-hoc commands or asking for passwords.
 
 ## Safety and scope
 
 - Separate read-only inspection from changes, and label each clearly.
-- Before preparing a script that changes state, confirm the user's request
-  authorizes the exact operation and target. Ask if the scope is ambiguous.
-- Determine how to undo the change before preparing the apply script. If it
-  cannot be safely reversed, explain that and ask how the user wants to proceed;
-  do not invent a misleading or destructive revert.
-- Preserve unrelated configuration and state. Do not change sudoers or broaden
-  privileges unless explicitly requested.
-- Never ask for, read, capture, or store the sudo password. Never run a
-  prepared script yourself, and never edit, move, or rename a task directory
-  while its script may still be running.
+- Before preparing a script that changes state, confirm the user's request authorizes the exact operation and target. Ask if the scope is ambiguous.
+- Determine how to undo the change before preparing the apply script. If it cannot be safely reversed, explain that and ask how the user wants to proceed; do not invent a misleading or destructive revert.
+- Preserve unrelated configuration and state. Do not change sudoers or broaden privileges unless explicitly requested.
+- Never ask for, read, capture, or store passwords, vault unlock secrets, tokens, or interactive login credentials. Never run a prepared script yourself, and never edit, move, or rename a task directory while its script may still be running.
 
-## Create a paired script set
+## Task layout
 
-Create one dedicated directory per task in the task root:
-`~/.local/state/privileged-shell/tasks`, or
-`$XDG_STATE_HOME/privileged-shell/tasks` when that is set. Name it with one
-filename-safe UTC timestamp (`YYYYMMDDTHHMMSSZ`) and one brief kebab-case
+Create one directory per task in the task root: `$STAGED_ROOT` when set,
+otherwise `${XDG_STATE_HOME:-$HOME/.local/state}/privileged-shell/tasks`. Name it
+with one filename-safe UTC timestamp (`YYYYMMDDTHHMMSSZ`) and a brief kebab-case
 description, holding exactly one apply/revert pair:
 
-    ~/.local/state/privileged-shell/tasks/20261010T161800Z_opencode-firewall/
-        20261010T161800Z_opencode-firewall_apply.sh   (+ .log)
-        20261010T161800Z_opencode-firewall_revert.sh  (+ .log)
+```
+<task_root>/20261010T161800Z_firewall-rule/
+    20261010T161800Z_firewall-rule_apply.sh   (+ .log)
+    20261010T161800Z_firewall-rule_revert.sh  (+ .log)
 
-    pattern: <UTC-ISO8601>_<brief-description>_<apply|revert>.<sh|log>
+pattern: <UTC-timestamp>_<kebab-description>_<apply|revert>.<sh|log>
+```
 
 Create the directory with private permissions, and use private permissions for
-scripts, logs, and state. Fail rather than overwrite an existing task directory
-or files, keep every rollback state file in the same directory, and do not
-create a duplicate `.txt` output.
+scripts, logs, and state (on a cross-user host, private to the shared group; see
+"Cross-user hosts"). Fail rather than overwrite an existing task directory or
+file, keep every rollback state file in the same directory, and do not create a
+duplicate `.txt` report.
 
 The **apply** script performs only the authorized request. For a read-only task
-it runs the requested privileged diagnostics without changing state; for a
-change it records any non-secret pre-change state needed for rollback in a
-separate private state file, and the **revert** script uses that state and checks
+it runs the requested diagnostics without changing state. For a change it
+records any non-secret pre-change state needed for rollback in a private state
+file in the task directory; the **revert** script uses that state and checks
 that the expected change is present before undoing it. For a read-only task the
 revert is a harmless no-op that records that no changes were made.
 
-Both scripts must use strict Bash mode, invoke `sudo` interactively as needed,
-and fail clearly on unexpected results. Do not run them with `sudo` in a way
-that makes output logs or files root-owned unless that is necessary and handled
-deliberately. Preserve an interactive terminal for the sudo prompt, never
-redirect or record password input, and capture stdout, stderr, command status
-and verification in the matching `.log` without logging secrets.
+## Script rules
 
-The runner requires each script to be executable (`0700`), to create its own
-`.log` and refuse to overwrite an existing one — so never pre-create a log or
-write into the task directory from outside — and to start with a short comment
-stating what it does, which is the only description the user reads before
-confirming.
+Both scripts must:
 
-## Running the prepared scripts
+- Use strict Bash: `set -Eeuo pipefail`.
+- Be executable (`0700`; `0750` on a cross-user host with a shared group).
+- Start with a leading comment describing what the script does. The runner shows the first 3 lines before approval, so make that comment accurate and specific.
+- Resolve `task_dir` and `log` from the runner's environment variables (below), with a fallback to the script's own directory.
+- Create their own `.log` and refuse to overwrite an existing file or symlink. Never pre-create a log or write into the task directory from outside the script.
+- Keep logs and state private: use `umask 077` locally, or `umask 027` on a shared host (the runner sets this for you; do not widen or override it on a shared host).
+- Print `OK: ...` as the final line on success, and `FAILED: ...` on failure (for example from an `EXIT` trap on non-zero status).
+- Never log secrets, tokens, passwords, or credential material.
+- Invoke `sudo` interactively when needed, preserve an interactive terminal for prompts, and never redirect or record password input. Do not run them with `sudo` in a way that makes outputs or files root-owned unless that is necessary and handled deliberately.
 
-The user runs the pair with the `staged` helper at `~/.local/bin/staged`, aliased
-in `~/.bashrc`:
+The runner copies the approved script to a private temporary directory and runs that copy, exporting:
 
-    sapp    newest *_apply.sh in the task root
-    srev    *_revert.sh of the newest task that shows an applied *.log
-    slist   table of tasks with age and applied state
+- `STAGED_TASK_DIR` — the task directory.
+- `STAGED_SCRIPT_PATH` — the original script path in the task directory.
+- `STAGED_LOG` — the log path in the task directory.
+- `STAGED_MODE` — `apply` or `revert`.
 
-`staged` prints the task, script, creation time and age, log path, and the
-script's own leading comment, then waits for Enter; any other key aborts.
-`sapp -n` shows the same without running. Point the user at these commands
-rather than pasting a path, and say which one to run. `srev` only follows a task
-that shows an applied `.log`, and age is measured on the file that actually runs.
+Use this header pattern:
 
-The script creates its own `.log`, so the user does not have to report back.
-Arm the watcher below and let the harness resume you when the run finishes.
+```bash
+task_dir="${STAGED_TASK_DIR:-$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)}"
+name="${BASH_SOURCE[0]##*/}"; stem="${name%.sh}"
+log="${STAGED_LOG:-$task_dir/$stem.log}"
+if [[ -e "$log" || -L "$log" ]]; then echo "FAILED: log already exists: $log" >&2; exit 1; fi
+( set -C; : > "$log" ) || { echo "FAILED: cannot create log: $log" >&2; exit 1; }
+exec > >(tee -a "$log") 2>&1
+trap 'rc=$?; if [[ $rc -ne 0 ]]; then echo "FAILED: unexpected exit $rc" >&2; fi' EXIT
+```
+
+Portability: scripts must run with Bash 3.2 on macOS and Linux. Avoid `mapfile`, associative arrays, `stat -c`, `date -d`, and GNU-only flags; use portable fallbacks (for example `stat -f` on macOS or plain shell tests).
+
+## Approval and running
+
+The runner is installed at `~/.local/bin/staged`, with shell functions in `~/.bashrc` or `~/.zshrc`:
+
+```
+sapp    run the newest *_apply.sh in the task root
+srev    run *_revert.sh of the newest task that shows an applied *.log
+slist   list tasks with age and applied state
+```
+
+Before running, `staged` prints the task, original script path, UTC creation time and age (of the script that runs), applied state, log path, the script's SHA-256 hash, and the script's leading comment. It waits for Enter; any other key aborts. It executes a private copy of the approved script, so the agent cannot swap it between approval and run. `sapp -n` is a dry run that shows the same information without running. Use `sapp --show` to print the script copy before confirming, and `sapp --expect <sha256>` to make the run match the hash shown by an earlier `-n` check.
+
+`srev` picks the newest task that shows an applied `.log`. If none does, it warns and falls back to the newest task with a revert script; pass an explicit selector if you want to avoid that fallback. Point the user at these commands rather than pasting a path, and say which one to run.
+
+Install or update with `scripts/install.sh [--shell bash|zsh] [--root DIR] [--shared]`:
+
+- Installs the runner and an idempotent marked block in `~/.bashrc` or `~/.zshrc`, backing up the file first.
+- `--uninstall` removes the marked block and the runner.
+- `--root DIR` sets `STAGED_ROOT` to an absolute custom task root.
+- `--shared` sets `STAGED_SHARED=1`, so child scripts run with umask `027` and cross-user logs and state are group-readable but not group-writable.
 
 ## Watching the log
 
 `~/.agents/skills/privileged-shell/scripts/watch-staged-log.sh` is a read-only
-watcher built for this handoff. Arm it as a background command and expect a
-completion notification instead of a user reply:
+watcher for the handoff. It works on Linux and macOS, needs no systemd unless
+`--unit-glob` is used, waits for the log to appear, and then reports `STARTED`,
+`OUTCOME`, and `LOG TAIL`:
 
-    ~/.agents/skills/privileged-shell/scripts/watch-staged-log.sh \
-      --log    "$task/<task>_apply.log" \
-      --script "$task/<task>_apply.sh" \
-      --success '^OK:' --failure '^FAILED:' \
-      [--unit-glob 'apt-batch-*'] [--timeout 3600]
+```
+~/.agents/skills/privileged-shell/scripts/watch-staged-log.sh \
+  --log    "$task/<task>_apply.log" \
+  --script "$task/<task>_apply.sh" \
+  --success '^OK:' --failure '^FAILED:' \
+  [--unit-glob 'apt-batch-*'] [--timeout 3600]
+```
 
-- Pass the marker regexes the prepared scripts actually use. Pairs normally end
-  a participant with `OK: ...` or `FAILED: ...`; use those exact prefixes. If a
-  pair has no marker line at all, the watcher can only report that the script
-  exited without one, so add a marker to future pairs.
-- It waits for the log to appear before treating the task as started, so the
-  user may still be at the Enter or sudo prompt when you arm it. The timeout
-  (default 3600s) also covers that wait; raise it if the user may take longer.
-- `--poll` (default 2s) and `--tail` (default 40 lines) only affect how often it
-  checks and how much of the log it prints at the end.
-- `--unit-glob` matters when the script detaches work into a transient
-  `systemd-run` unit (for example `apt-batch-*`). If the script process
-  disappears without a marker, the watcher keeps waiting for a matching active
-  unit and reports that the script was likely dropped, with the unit's result.
-- It never runs an apply/revert script, never writes to the task directory, and
-  never modifies the log; it only reads with `stat`, `grep`, `tail`, `pgrep`
-  and `systemctl`.
-- Run it on the host that owns the log, as the user who owns the task directory.
-  When the task runs on another machine, arm it there, for example
-  `ssh HOST -- ~/.agents/skills/privileged-shell/scripts/watch-staged-log.sh ...`.
-  If the skill is not installed on that host, copy this single file over first;
-  it needs only bash, coreutils, and procps, plus systemd for `--unit-glob`.
-- Read the captured output as `STARTED`, `OUTCOME`, and `LOG TAIL`. Exit codes:
-  `0` success marker (or a dropped script whose unit succeeded), `1` failure
-  marker / exit without a marker / failed unit, `2` usage error, `3` timeout,
-  `4` log unreachable. `STARTED` also prints the log size and mtime, which is
-  what proves the log belongs to this run and not an earlier one.
+- Pass the exact marker regexes the scripts use. If a pair has no marker line, add one in future pairs.
+- It waits for the log before treating the task as started, so the user may still be at the Enter or sudo prompt when it is armed. The timeout (default 3600s) also covers that wait; raise it if the user may take longer.
+- `--poll` (default 2s) and `--tail` (default 40 lines) control how often it checks and how much log it prints at the end.
+- `--unit-glob` is Linux/systemd-only, for scripts that detach work into a transient `systemd-run` unit; omit it on macOS.
+- It never runs scripts, writes to the task directory, or modifies the log; it only reads with `stat`, `grep`, `tail`, `pgrep`, and optionally `systemctl`.
+- Run it on the host that owns the log, as a user who can read it. For another host, arm it there, for example `ssh host -- ~/.agents/skills/privileged-shell/scripts/watch-staged-log.sh ...`; copy this single file over first if the skill is not installed there. It needs bash and standard file/process tools (`stat`, `tail`, `grep`, `pgrep`, `ps`), plus systemd only for `--unit-glob`.
+- Exit codes: `0` success marker or detached unit succeeded, `1` failure marker / exit without a marker / failed unit, `2` usage error, `3` timeout, `4` log unreachable. `STARTED` also prints the log size and mtime, proving the log belongs to this run and not an earlier one.
 
-Do not replace this with a foreground `sleep`/poll loop in the main
-conversation when the harness can run a background command and notify you when
-it finishes. Watching is the default; asking for “done” is the fallback.
+Arm the watcher as a background command and expect a completion notification instead of a user reply. Never replace it with a foreground sleep or poll loop in the main conversation when the harness can run a background command and notify you.
+
+## Cross-user hosts
+
+When the agent and user are different accounts on the same host (for example a
+shared host), use a task root both can use, such as
+`/var/lib/privileged-shell/tasks` owned by `root:sharedgroup` with mode `2770`
+(setgid), plus ACLs for both users or shared group membership.
+
+- Creating the shared root, group and ACLs needs root, so it is itself a one-off
+  handoff: stage an apply/revert pair and let the user run it.
+- The agent creates each task directory with mode `2770` (setgid, group-writable
+  so the user's runner can create logs and state) and scripts with mode `0750`
+  (owner writable, group readable and executable), and uses `umask 027` so logs
+  and state are group-readable but not group-writable. Scripts must not widen
+  permissions further.
+- Never put secrets in scripts or logs.
+- The user installs the runner from their own copy of the skill with
+  `scripts/install.sh --shell zsh|bash --root <shared root> --shared`. That
+  exports `STAGED_ROOT=<shared root>` and `STAGED_SHARED=1` in their shell; the
+  user runs `sapp`, `srev`, and `slist` there.
+- Run the watcher as the agent against the log path under the shared root. If
+  the host mounts `/proc` with `hidepid`, the agent cannot see the user's
+  process; rely on the log markers or have the user run the watcher.
+- The agent cannot write the user's home. If the shared root is not ready, stage
+  in a directory the user can read and hand the user one exact command that runs
+  the new runner against that root, for example
+  `staged --root DIR apply` (or `bash /path/to/staged --root DIR apply`).
+- Approval integrity on shared roots: the runner copies the script to a
+  user-owned private temporary directory and shows its SHA-256 hash, so agent
+  edits after display do not change what runs. Check its hash matches any hash
+  shown by an earlier dry run (`--expect <sha256>`).
 
 ## Handoff and verification
+
 - Explain what the apply script does and what the revert script restores.
-- Give the user the exact command to run, normally `sapp`, plus the log path.
-- Arm the watcher in the background as part of the handoff, before or right
-  after the user starts the script. Do not ask the user to reply **“done”** as
-  the default; the watcher's completion notification resumes you.
-- When resumed, read the captured watcher output: `STARTED` confirms this run
-  created the log, `OUTCOME` gives the marker or the failure mode, and
-  `LOG TAIL` is the evidence. `TIMEOUT`, `NO-MARKER`, or a log older than the
-  handoff is not success. `DROPPED` means the script lost its terminal, and the
-  watcher's exit status is the detached unit's result, so read `UNIT RESULT` and
-  the tail before calling the change done.
-- Fallback only: if the harness cannot run background commands or cannot notify
-  you when one finishes, or the log is not reachable from where you run, say so
-  plainly, ask the user to reply **“done”**, and read the log only after that.
-- Verify the result from the log and permitted read-only checks. Distinguish
-  verified facts from assumptions, and report failures clearly.
-- Keep scripts, logs, and rollback state until verification is complete. Do not
-  clean them up unless the user asks, and do not remove a task directory while a
-  watcher for it is still running.
+- Give the user the exact command to run, normally `sapp` (or `sapp -n` first, then `sapp --expect <hash>` to pin that copy), plus the log path.
+- Arm the watcher in the background as part of the handoff, before or right after the user starts the script. Do not ask the user to reply "done" by default; the watcher's completion notification resumes you.
+- When resumed, read the captured watcher output: `STARTED` confirms this run created the log, `OUTCOME` gives the marker or failure mode, and `LOG TAIL` is the evidence. `TIMEOUT`, `NO-MARKER`, or a log older than the handoff is not success. `DROPPED` means the script lost its terminal; read `UNIT RESULT` and the tail before calling the change done.
+- Fallback only: if the harness cannot run background commands or notify you when one finishes, or the log is unreachable from where you run, say so plainly, ask the user to reply "done", and read the log only after that.
+- Verify the result from the log and permitted read-only checks. Distinguish verified facts from assumptions, and report failures clearly.
+- Keep scripts, logs, and rollback state until verification is complete. Do not clean them up unless the user asks, and do not remove a task directory while a watcher for it is still running.
