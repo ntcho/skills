@@ -62,7 +62,7 @@ Both scripts must:
 
 - Use strict Bash: `set -Eeuo pipefail`.
 - Be executable (`0700`; `0750` on a cross-user host with a shared group).
-- Start with a leading comment describing what the script does. The runner shows the first 3 lines before approval, so make that comment accurate and specific.
+- Start with a leading comment describing what the script does. The runner shows the full leading comment wrapped to the terminal width before approval, so make that comment accurate and specific.
 - Resolve `task_dir` and `log` from the runner's environment variables (below), with a fallback to the script's own directory.
 - Create their own `.log` and refuse to overwrite an existing file or symlink. Never pre-create a log or write into the task directory from outside the script.
 - Keep logs and state private: use `umask 077` locally, or `umask 027` on a shared host (the runner sets this for you; do not widen or override it on a shared host).
@@ -101,7 +101,36 @@ srev    run *_revert.sh of the newest task that shows an applied *.log
 slist   list tasks with age and applied state
 ```
 
-Before running, `staged` prints the task, original script path, UTC creation time and age (of the script that runs), applied state, log path, the script's SHA-256 hash, and the script's leading comment. It waits for Enter; any other key aborts. It executes a private copy of the approved script, so the agent cannot swap it between approval and run. `sapp -n` is a dry run that shows the same information without running. Use `sapp --show` to print the script copy before confirming, and `sapp --expect <sha256>` to make the run match the hash shown by an earlier `-n` check.
+Before running, `staged` shows a short approval screen:
+
+```
+  14 min ago · server cross-user setup
+
+  Creates the shared task folder, installs the updated runner and
+  shell block, and syncs the skill clone.
+
+  Enter run · d details · any other key aborts
+```
+
+- Line 1 is the age of the script that runs (green under 1 hour, yellow
+  under 1 day, red older) and the readable task name: the UTC timestamp prefix
+  is dropped and dashes/underscores become spaces. Revert screens add `revert`
+  to the name.
+- Next is the full leading description comment, reflowed and wrapped to the
+  terminal width.
+- Only when the task is already applied is there one red line:
+  `⚠ Already applied <local day/time>. Enter runs it again.` Nothing about
+  applied state appears otherwise.
+- Enter runs the task, `d` prints the details (task directory, script path,
+  log path, local creation time, SHA-256) and prompts again, and any other key
+  aborts.
+
+Times are local. Color is used only when stdout is a terminal and `NO_COLOR`
+is unset. The runner executes a private copy of the approved script, so the
+agent cannot swap it between approval and run. `sapp -n` is a dry run that
+prints the same screen plus the details and runs nothing. Use `sapp --show` to
+print the script copy before confirming, and `sapp --expect <sha256>` to make
+the run match the hash shown by an earlier `-n` check.
 
 `srev` picks the newest task that shows an applied `.log`. If none does, it warns and falls back to the newest task with a revert script; pass an explicit selector if you want to avoid that fallback. Point the user at these commands rather than pasting a path, and say which one to run.
 
@@ -164,9 +193,9 @@ shared host), use a task root both can use, such as
   the new runner against that root, for example
   `staged --root DIR apply` (or `bash /path/to/staged --root DIR apply`).
 - Approval integrity on shared roots: the runner copies the script to a
-  user-owned private temporary directory and shows its SHA-256 hash, so agent
-  edits after display do not change what runs. Check its hash matches any hash
-  shown by an earlier dry run (`--expect <sha256>`).
+  user-owned private temporary directory and shows its SHA-256 hash in the `d`
+  details view, so agent edits after display do not change what runs. Check its
+  hash matches any hash shown by an earlier dry run (`--expect <sha256>`).
 
 ## Handoff and verification
 

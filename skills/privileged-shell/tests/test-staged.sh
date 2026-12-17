@@ -139,7 +139,7 @@ make_script() {
 # ${mode} fixture task ${label}.
 # First description line.
 # Second description line.
-# Third line is not displayed.
+# Third description line is displayed.
 set -Eeuo pipefail
 log=\${STAGED_LOG:?STAGED_LOG not set}
 if [ -e "\$log" ]; then
@@ -251,19 +251,27 @@ root="$TMPROOT/dryroot"
 make_task "$root" "20200101T000100Z_drytask" "202001010001.00" "202001010001.00"
 dry_log="$root/20200101T000100Z_drytask/20200101T000100Z_drytask_apply.log"
 
-run_cmd env STAGED_ROOT="$root" STAGED_YES=0 bash "$STAGED" apply -n
+run_cmd env STAGED_ROOT="$root" STAGED_YES=0 COLUMNS=200 bash "$STAGED" apply -n
 assert_status "dry-run exits 0 without a tty" 0 "$CAP_STATUS"
-assert_contains "dry-run shows SHA256 label" "$CAP_OUT" "SHA256:    "
-assert_contains "dry-run shows task" "$CAP_OUT" "Task:      20200101T000100Z_drytask"
-assert_contains "dry-run shows original script path" "$CAP_OUT" "$root/20200101T000100Z_drytask/20200101T000100Z_drytask_apply.sh"
-assert_contains "dry-run shows Log path" "$CAP_OUT" "Log:       $dry_log"
+assert_contains "dry-run shows SHA256 label" "$CAP_OUT" "SHA256:   "
+assert_contains "dry-run shows task dir" "$CAP_OUT" "Task dir: $root/20200101T000100Z_drytask"
+assert_contains "dry-run shows original script path" "$CAP_OUT" "Script:   $root/20200101T000100Z_drytask/20200101T000100Z_drytask_apply.sh"
+assert_contains "dry-run shows Log path" "$CAP_OUT" "Log:      $dry_log"
+assert_contains "dry-run shows Created local time" "$CAP_OUT" "Created:  2020-01-01 00:01"
+title_line=$(line_containing "$CAP_OUT" "· drytask")
+assert_contains "dry-run title has readable task name" "$title_line" "· drytask"
+assert_not_contains "dry-run title drops timestamp prefix" "$title_line" "20200101T000100Z"
 assert_contains "dry-run shows first description line" "$CAP_OUT" "First description line."
 assert_contains "dry-run shows second description line" "$CAP_OUT" "Second description line."
-assert_not_contains "dry-run caps description at 3 lines" "$CAP_OUT" "Third line is not displayed."
-assert_not_contains "dry-run does not prompt" "$CAP_OUT" "Press Enter"
+assert_contains "dry-run shows full description" "$CAP_OUT" "Third description line is displayed."
+assert_contains "dry-run shows key line" "$CAP_OUT" "Enter run · d details · any other key aborts"
+assert_not_contains "dry-run does not say Press Enter" "$CAP_OUT" "Press Enter"
+assert_not_contains "dry-run does not say type y" "$CAP_OUT" "type y"
+assert_not_contains "dry-run shows no applied line when not applied" "$CAP_OUT" "Already applied"
+assert_not_contains "dry-run writes no color codes when not a tty" "$CAP_OUT" "$(printf '\033')"
 assert_file_absent "dry-run does not execute script" "$dry_log"
 hash_line=$(line_containing "$CAP_OUT" "SHA256:")
-hash_value=$(trim_spaces "${hash_line#SHA256:}")
+hash_value=$(trim_spaces "${hash_line#*SHA256:}")
 assert_eq "dry-run prints a 64-character SHA-256" "${#hash_value}" "64"
 
 root="$TMPROOT/applyroot"
@@ -274,7 +282,7 @@ apply_log="$task_dir/20200101T000100Z_applytask_apply.log"
 
 run_cmd env STAGED_ROOT="$root" STAGED_YES=1 STAGED_SHARED=0 bash "$STAGED" apply
 assert_status "apply with STAGED_YES=1 exits 0" 0 "$CAP_STATUS"
-assert_contains "apply output shows SHA256" "$CAP_OUT" "SHA256:    "
+assert_contains "apply output shows SHA256" "$CAP_OUT" "SHA256:   "
 assert_contains "apply output shows script marker" "$CAP_OUT" "OK: apply fixture"
 assert_file_exists "apply creates log in task dir" "$apply_log"
 log_body=$(cat "$apply_log")
@@ -318,13 +326,13 @@ second_dir="$root/20200101T000200Z_second"
 
 run_cmd env STAGED_ROOT="$root" STAGED_YES=1 STAGED_SHARED=0 bash "$STAGED" apply 2
 assert_status "apply numeric selector exits 0" 0 "$CAP_STATUS"
-assert_contains "apply numeric selector picks second row" "$CAP_OUT" "Script:    $first_dir/20200101T000100Z_first_apply.sh"
+assert_contains "apply numeric selector picks second row" "$CAP_OUT" "Script:   $first_dir/20200101T000100Z_first_apply.sh"
 assert_file_exists "numeric selector ran the selected task" "$first_dir/20200101T000100Z_first_apply.log"
 assert_file_absent "numeric selector did not run the other task" "$second_dir/20200101T000200Z_second_apply.log"
 
 run_cmd env STAGED_ROOT="$root" STAGED_YES=1 STAGED_SHARED=0 bash "$STAGED" apply second
 assert_status "apply substring selector exits 0" 0 "$CAP_STATUS"
-assert_contains "apply substring selector picks matching task" "$CAP_OUT" "Script:    $second_dir/20200101T000200Z_second_apply.sh"
+assert_contains "apply substring selector picks matching task" "$CAP_OUT" "Script:   $second_dir/20200101T000200Z_second_apply.sh"
 assert_file_exists "substring selector ran the selected task" "$second_dir/20200101T000200Z_second_apply.log"
 
 run_cmd env STAGED_ROOT="$root" STAGED_YES=1 STAGED_SHARED=0 bash "$STAGED" apply does-not-exist
@@ -346,7 +354,7 @@ printf 'OK: mid apply\n' > "$root/20200101T000200Z_mid/20200101T000200Z_mid_appl
 
 run_cmd env STAGED_ROOT="$root" STAGED_YES=1 STAGED_SHARED=0 bash "$STAGED" revert
 assert_status "revert without selector exits 0" 0 "$CAP_STATUS"
-assert_contains "revert picks newest applied task" "$CAP_OUT" "Task:      20200101T000200Z_mid"
+assert_contains "revert picks newest applied task" "$CAP_OUT" "revert · mid"
 assert_file_exists "revert creates revert log" "$root/20200101T000200Z_mid/20200101T000200Z_mid_revert.log"
 assert_contains "revert sets STAGED_MODE=revert" "$(cat "$root/20200101T000200Z_mid/20200101T000200Z_mid_revert.log")" "mode=revert"
 assert_file_absent "revert does not pick newer unapplied task" "$root/20200101T000300Z_new/20200101T000300Z_new_revert.log"
@@ -358,7 +366,7 @@ make_task "$root" "20200101T000200Z_new" "202001010002.00" "202001010002.00"
 run_cmd env STAGED_ROOT="$root" STAGED_YES=1 STAGED_SHARED=0 bash "$STAGED" revert
 assert_status "revert fallback exits 0" 0 "$CAP_STATUS"
 assert_contains "revert fallback warns" "$CAP_OUT" "warning: no applied task found"
-assert_contains "revert fallback picks newest revert task" "$CAP_OUT" "Task:      20200101T000200Z_new"
+assert_contains "revert fallback picks newest revert task" "$CAP_OUT" "revert · new"
 assert_file_exists "revert fallback creates revert log" "$root/20200101T000200Z_new/20200101T000200Z_new_revert.log"
 
 # -------------------------------------------------------- approval integrity -
@@ -531,7 +539,7 @@ expect_log="$expect_dir/20200101T000100Z_expect_apply.log"
 run_cmd env STAGED_ROOT="$root" STAGED_YES=0 bash "$STAGED" apply -n
 assert_status "expect hash lookup dry-run exits 0" 0 "$CAP_STATUS"
 expect_hash_line=$(line_containing "$CAP_OUT" "SHA256:")
-expect_hash_value=$(trim_spaces "${expect_hash_line#SHA256:}")
+expect_hash_value=$(trim_spaces "${expect_hash_line#*SHA256:}")
 expect_hash_upper=$(printf '%s' "$expect_hash_value" | LC_ALL=C tr 'a-f' 'A-F')
 run_cmd env STAGED_ROOT="$root" STAGED_YES=1 STAGED_SHARED=0 bash "$STAGED" apply --expect "$expect_hash_upper"
 assert_status "apply with matching --expect (uppercase) exits 0" 0 "$CAP_STATUS"
@@ -608,6 +616,208 @@ run_cmd env STAGED_ROOT="$root" STAGED_YES=1 STAGED_SHARED=0 bash "$STAGED" appl
 assert_status "script without shebang runs via bash" 0 "$CAP_STATUS"
 assert_contains "script without shebang produces output" "$CAP_OUT" "NOSHEBANG"
 assert_file_exists "script without shebang creates log" "$root/$task/${task}_apply.log"
+
+# ------------------------------------------- approval screen layout -------
+
+root="$TMPROOT/screenroot"
+task="20200101T000100Z_server_cross-user-setup"
+dir="$root/$task"
+mkdir -p "$dir"
+chmod 700 "$dir"
+screen_script="$dir/${task}_apply.sh"
+cat > "$screen_script" <<'EOF'
+#!/usr/bin/env bash
+# This is a long leading description that should wrap across several lines
+# and include every comment line through the final sentence.
+set -Eeuo pipefail
+printf 'OK: screen fixture\n' > "$STAGED_LOG"
+EOF
+chmod 700 "$screen_script"
+touch -t 202001010001.00 "$screen_script"
+
+run_cmd env STAGED_ROOT="$root" STAGED_YES=0 COLUMNS=40 bash "$STAGED" apply setup -n
+assert_status "wrapped description dry-run exits 0" 0 "$CAP_STATUS"
+assert_contains "title turns dashes and underscores into spaces" "$CAP_OUT" "· server cross user setup"
+assert_contains "wrapped description first line" "$CAP_OUT" "  This is a long leading description"
+assert_contains "wrapped description full leading comment" "$CAP_OUT" "  the final sentence."
+assert_not_contains "wrapped description does not keep unwrapped source line" "$CAP_OUT" \
+  "This is a long leading description that should wrap across several lines"
+
+# Revert title says so and keeps the readable description.
+cat > "$dir/${task}_revert.sh" <<'EOF'
+#!/usr/bin/env bash
+# Reverts the screen fixture.
+set -Eeuo pipefail
+printf 'OK: revert fixture\n' > "$STAGED_LOG"
+EOF
+chmod 700 "$dir/${task}_revert.sh"
+touch -t 202001010001.00 "$dir/${task}_revert.sh"
+
+run_cmd env STAGED_ROOT="$root" STAGED_YES=0 COLUMNS=80 bash "$STAGED" revert setup -n
+assert_status "revert dry-run with readable title exits 0" 0 "$CAP_STATUS"
+assert_contains "revert title says revert" "$CAP_OUT" "· revert · server cross user setup"
+
+# Applied warning appears only when applied, with local day/time.
+root="$TMPROOT/appliedroot"
+task="20200101T000100Z_already-there"
+dir="$root/$task"
+mkdir -p "$dir"
+chmod 700 "$dir"
+applied_script="$dir/${task}_apply.sh"
+cat > "$applied_script" <<'EOF'
+#!/usr/bin/env bash
+# Applied fixture.
+set -Eeuo pipefail
+printf 'OK: applied\n' > "$STAGED_LOG"
+EOF
+chmod 700 "$applied_script"
+touch -t 202001010001.00 "$applied_script"
+applied_log="$dir/${task}_apply.log"
+printf 'OK: previous run\n' > "$applied_log"
+touch -t 202001010002.30 "$applied_log"
+
+run_cmd env STAGED_ROOT="$root" STAGED_YES=0 COLUMNS=80 bash "$STAGED" apply already -n
+assert_status "applied dry-run exits 0" 0 "$CAP_STATUS"
+assert_contains "applied screen shows one warning with local time" "$CAP_OUT" \
+  "  ⚠ Already applied Wed 2020-01-01 00:02. Enter runs it again."
+
+# Age labels and color thresholds. Helper sets mtime from epoch portably.
+touch_epoch() {
+  local f=$1 t=$2 stamp=''
+  if stamp=$(date -d "@$t" '+%Y%m%d%H%M.%S' 2>/dev/null) || \
+     stamp=$(date -r "$t" '+%Y%m%d%H%M.%S' 2>/dev/null); then
+    touch -t "$stamp" "$f"
+    return $?
+  fi
+  return 1
+}
+
+root="$TMPROOT/ageroot"
+now_epoch=$(date +%s)
+make_age_task() {
+  local name=$1 epoch=$2 d="$root/$1"
+  mkdir -p "$d"
+  chmod 700 "$d"
+  cat > "$d/${name}_apply.sh" <<'EOF'
+#!/usr/bin/env bash
+# Age fixture.
+set -Eeuo pipefail
+EOF
+  chmod 700 "$d/${name}_apply.sh"
+  touch_epoch "$d/${name}_apply.sh" "$epoch" || exit 1
+}
+make_age_task "20200101T000100Z_hours-old" "$((now_epoch - 7200))"
+make_age_task "20200101T000200Z_days-old" "$((now_epoch - 172800))"
+
+run_cmd env STAGED_ROOT="$root" STAGED_YES=0 COLUMNS=80 bash "$STAGED" apply hours-old -n
+assert_status "hours-old dry-run exits 0" 0 "$CAP_STATUS"
+assert_contains "age shows hours" "$CAP_OUT" "2 hours ago"
+
+run_cmd env STAGED_ROOT="$root" STAGED_YES=0 COLUMNS=80 bash "$STAGED" apply days-old -n
+assert_status "days-old dry-run exits 0" 0 "$CAP_STATUS"
+assert_contains "age shows days" "$CAP_OUT" "2 days ago"
+
+# Interactive pty checks when script(1) is available (Linux util-linux or BSD).
+pty_style=''
+if command -v script >/dev/null 2>&1; then
+  if script -qec true /dev/null >/dev/null 2>&1; then
+    pty_style=linux
+  elif script -q /dev/null true >/dev/null 2>&1; then
+    pty_style=bsd
+  fi
+fi
+run_pty() {
+  local keys=$1 wrapper=$2
+  if [ "$pty_style" = linux ]; then
+    printf '%s' "$keys" | script -qec "$wrapper" /dev/null
+  elif [ "$pty_style" = bsd ]; then
+    printf '%s' "$keys" | script -q /dev/null "$wrapper"
+  else
+    return 127
+  fi
+}
+
+if [ -n "$pty_style" ]; then
+  esc=$(printf '\033')
+  wrapper="$TMPROOT/pty-wrapper.sh"
+  make_wrapper() {
+    local body=$1
+    cat > "$wrapper" <<EOF
+#!/bin/sh
+exec env $body
+EOF
+    chmod 700 "$wrapper"
+  }
+
+  make_wrapper "STAGED_ROOT='$root' COLUMNS=80 bash '$STAGED' apply hours-old -n"
+  CAP_OUT=$(run_pty '' "$wrapper" 2>&1)
+  CAP_STATUS=$?
+  assert_status "pty dry-run exits 0" 0 "$CAP_STATUS"
+  assert_contains "pty yellow age has yellow color" "$CAP_OUT" "${esc}[33m2 hours ago${esc}[0m"
+
+  make_wrapper "STAGED_ROOT='$root' COLUMNS=80 bash '$STAGED' apply days-old -n"
+  CAP_OUT=$(run_pty '' "$wrapper" 2>&1)
+  CAP_STATUS=$?
+  assert_status "pty old dry-run exits 0" 0 "$CAP_STATUS"
+  assert_contains "pty red age has red color" "$CAP_OUT" "${esc}[31m2 days ago${esc}[0m"
+
+  make_wrapper "STAGED_ROOT='$root' COLUMNS=80 NO_COLOR=1 bash '$STAGED' apply hours-old -n"
+  CAP_OUT=$(run_pty '' "$wrapper" 2>&1)
+  CAP_STATUS=$?
+  assert_status "pty NO_COLOR dry-run exits 0" 0 "$CAP_STATUS"
+  assert_not_contains "NO_COLOR disables color on tty" "$CAP_OUT" "$esc"
+
+  make_age_task "20200101T000300Z_fresh-now" "$(date +%s)"
+  make_wrapper "STAGED_ROOT='$root' COLUMNS=80 bash '$STAGED' apply fresh-now -n"
+  CAP_OUT=$(run_pty '' "$wrapper" 2>&1)
+  CAP_STATUS=$?
+  assert_status "pty fresh dry-run exits 0" 0 "$CAP_STATUS"
+  assert_contains "fresh age is green on tty" "$CAP_OUT" "${esc}[32mjust now${esc}[0m"
+
+  # Enter runs, d shows details and prompts again, any other key aborts.
+  root="$TMPROOT/ptyroot"
+  task="20200101T000100Z_keyboard-task"
+  dir="$root/$task"
+  mkdir -p "$dir"
+  chmod 700 "$dir"
+  cat > "$dir/${task}_apply.sh" <<'EOF'
+#!/usr/bin/env bash
+# Keyboard fixture.
+set -Eeuo pipefail
+printf 'OK: keyboard\n' > "$STAGED_LOG"
+EOF
+  chmod 700 "$dir/${task}_apply.sh"
+  pty_log="$dir/${task}_apply.log"
+
+  make_wrapper "STAGED_ROOT='$root' COLUMNS=80 bash '$STAGED' apply keyboard"
+  CAP_OUT=$(run_pty $'d\n\n' "$wrapper" 2>&1)
+  CAP_STATUS=$?
+  assert_status "d then Enter exits 0" 0 "$CAP_STATUS"
+  assert_contains "d prints task dir details" "$CAP_OUT" "Task dir: $dir"
+  assert_contains "d prints script details" "$CAP_OUT" "Script:   $dir/${task}_apply.sh"
+  assert_contains "d prints log details" "$CAP_OUT" "Log:      $pty_log"
+  assert_contains "d prints SHA256 details" "$CAP_OUT" "SHA256:   "
+  assert_contains "d prompts again" "$CAP_OUT" "Enter run · d details · any other key aborts"
+  assert_file_exists "d then Enter runs script" "$pty_log"
+  rm -f "$pty_log"
+
+  CAP_OUT=$(run_pty 'x' "$wrapper" 2>&1)
+  CAP_STATUS=$?
+  if [ "$CAP_STATUS" -ne 0 ]; then
+    ok "any other key aborts"
+  else
+    fail "any other key aborts" "exit status was 0"
+  fi
+  assert_contains "abort message is clear" "$CAP_OUT" "Aborted."
+  assert_file_absent "abort does not run script" "$pty_log"
+
+  CAP_OUT=$(run_pty $'\n' "$wrapper" 2>&1)
+  CAP_STATUS=$?
+  assert_status "Enter runs script" 0 "$CAP_STATUS"
+  assert_file_exists "Enter creates log" "$pty_log"
+else
+  ok "pty interactive tests skipped (script not usable)"
+fi
 
 printf '\n%d passed, %d failed\n' "$pass_count" "$fail_count"
 if [ "$fail_count" -ne 0 ]; then
